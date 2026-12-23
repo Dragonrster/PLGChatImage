@@ -1,9 +1,9 @@
 name: PLGChatImage
-version: 1.0.0
+version: 1.1.0
 main: cn.dragonrster.plgchatimage.PLGChatImagePlugin
 api-version: '1.21'
 author: Dragonrster
-description: QQ /mcsay 高清图片游戏内地图预览（256x256 发光展示框，零 Mod、零材质包、零背包风险）
+description: QQ /mcsay 高清图片与 GIF 动图游戏内地图预览（256x256 发光展示框，零 Mod、零材质包）
 commands:
   plgimg:
     description: 预览或广播聊天高清图片

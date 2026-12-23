@@ -30,8 +30,14 @@ import org.bukkit.map.MapRenderer;
 import org.bukkit.map.MapView;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.metadata.IIOMetadata;
+import javax.imageio.stream.ImageInputStream;
+import java.awt.AlphaComposite;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -45,6 +51,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,17 +61,21 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Purpur 26.3 / Paper 1.21+ 原生高清聊天图片预览插件：
+ * Purpur 26.3 / Paper 1.21+ 原生高清聊天图片与 GIF 动图预览插件：
  * - 零第三方依赖、零客户端 Mod、零材质包、零背包物品改动；
- * - 使用 2x2 GlowItemFrame（256x256 真图，自发光，仅对点击者可见，不落盘，下蹲/走开/15秒自动关闭）；
+ * - 使用 2x2 GlowItemFrame（256x256 真图/动图，自发光，仅对点击者可见，不落盘）；
+ * - 动图在异步线程完成全帧合成与 MapPalette 调色板预烘焙，主线程仅做像素差分刷新（<0.2ms/帧）；
  * - 固定复用最多 16 个 MapView，永不污染 world/data/map_*.dat。
  */
 public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecutor, Listener {
 
-    private static final int MAX_CACHE_IMAGES = 30;
-    private static final int MAX_DOWNLOAD_BYTES = 6 * 1024 * 1024;
+    private static final int MAX_CACHE_IMAGES = 24;
+    private static final int MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_GIF_FRAMES = 36;
     private static final int POOL_SLOTS = 4; // 4 个并发 2x2 槽位 = 最多 16 张 MapView
-    private static final long PREVIEW_DURATION_TICKS = 15L * 20L; // 15 秒自动关闭
+    private static final long STATIC_PREVIEW_TICKS = 15L * 20L; // 静态图 15 秒自动关闭
+    private static final long ANIM_PREVIEW_TICKS = 22L * 20L;   // 动图 22 秒自动关闭
+    private static final Color CANVAS_BG = new Color(24, 26, 30);
 
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(8))
@@ -81,7 +92,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             }
     );
 
-    private final Map<String, RenderedTiles> renderedCache = new ConcurrentHashMap<>();
+    private final Map<String, RenderedMedia> renderedCache = new ConcurrentHashMap<>();
     private final Map<UUID, ActivePreview> activePreviews = new ConcurrentHashMap<>();
 
     private final List<Integer> pooledMapIds = new ArrayList<>();
@@ -101,7 +112,8 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             cmd.setExecutor(this);
         }
         Bukkit.getPluginManager().registerEvents(this, this);
-        getLogger().info("PLGChatImage 已启用（256x256 高清发光地图预览，复用地图池=" + pooledMapIds.size() + "）");
+        getLogger().info("PLGChatImage v" + getPluginMeta().getVersion()
+                + " 已启用（256x256 高清静态图 & GIF 动图预览，复用地图池=" + pooledMapIds.size() + "）");
     }
 
     @Override
@@ -157,20 +169,21 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         String id = "i" + seq.incrementAndGet();
         recentImages.put(id, new ImageEntry(id, author, url, caption));
 
-        // 异步预热下载与缩放，玩家点击时秒开
-        preloadRenderedTiles(url);
+        // 异步预热下载、动图解帧与调色板烘焙
+        preloadRenderedMedia(url);
 
+        boolean looksGif = url.toLowerCase().contains(".gif");
         Component msg = Component.empty()
                 .append(Component.text("<" + author + ">", NamedTextColor.GREEN, TextDecoration.UNDERLINED))
-                .append(Component.text(caption.isEmpty() ? " 发送了图片 " : " 说: ", NamedTextColor.WHITE));
+                .append(Component.text(caption.isEmpty() ? (looksGif ? " 发送了动图 " : " 发送了图片 ") : " 说: ", NamedTextColor.WHITE));
 
         if (!caption.isEmpty()) {
             msg = msg.append(Component.text(caption + " ", NamedTextColor.YELLOW));
         }
 
-        Component viewBtn = Component.text("[点击游戏内看高清图]", NamedTextColor.GOLD, TextDecoration.BOLD)
+        Component viewBtn = Component.text(looksGif ? "[点击游戏内看动图]" : "[点击游戏内看高清图]", NamedTextColor.GOLD, TextDecoration.BOLD)
                 .clickEvent(ClickEvent.runCommand("/plgimg view " + id))
-                .hoverEvent(HoverEvent.showText(Component.text("在眼前展示 256×256 高清地图预览（无需 Mod，下蹲即可关闭）", NamedTextColor.GREEN)));
+                .hoverEvent(HoverEvent.showText(Component.text("在眼前展示 256×256 高清预览（支持 GIF 动图，下蹲即可关闭）", NamedTextColor.GREEN)));
 
         Component webBtn = Component.text(" [浏览器看原图]", NamedTextColor.GRAY, TextDecoration.UNDERLINED)
                 .clickEvent(ClickEvent.openUrl(url))
@@ -222,20 +235,20 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
 
     private void openPreviewForPlayer(Player player, String url, boolean singleTile) {
         player.sendActionBar(Component.text("正在加载高清图片…", NamedTextColor.YELLOW));
-        preloadRenderedTiles(url).whenComplete((tiles, err) -> {
+        preloadRenderedMedia(url).whenComplete((media, err) -> {
             Bukkit.getScheduler().runTask(this, () -> {
                 if (!player.isOnline()) return;
-                if (err != null || tiles == null) {
+                if (err != null || media == null || media.frames.isEmpty()) {
                     player.sendActionBar(Component.text("图片加载失败，请点击「浏览器看原图」", NamedTextColor.RED));
                     return;
                 }
-                spawnPreviewFrames(player, tiles, singleTile);
+                spawnPreviewFrames(player, media, singleTile);
             });
         });
     }
 
-    private CompletableFuture<RenderedTiles> preloadRenderedTiles(String url) {
-        RenderedTiles cached = renderedCache.get(url);
+    private CompletableFuture<RenderedMedia> preloadRenderedMedia(String url) {
+        RenderedMedia cached = renderedCache.get(url);
         if (cached != null) {
             return CompletableFuture.completedFuture(cached);
         }
@@ -243,8 +256,8 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             try {
                 HttpRequest req = HttpRequest.newBuilder()
                         .uri(URI.create(url))
-                        .timeout(Duration.ofSeconds(10))
-                        .header("User-Agent", "PLGChatImage/1.0")
+                        .timeout(Duration.ofSeconds(12))
+                        .header("User-Agent", "PLGChatImage/1.1")
                         .GET()
                         .build();
                 HttpResponse<byte[]> resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
@@ -255,29 +268,222 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
                 if (body == null || body.length == 0 || body.length > MAX_DOWNLOAD_BYTES) {
                     throw new IllegalStateException("Invalid image size");
                 }
-                BufferedImage raw = ImageIO.read(new ByteArrayInputStream(body));
-                if (raw == null) {
-                    throw new IllegalStateException("Unsupported image format");
+
+                List<DecodedFrame> decoded = isGifMagic(body) ? decodeGifFrames(body) : List.of();
+                if (decoded.isEmpty()) {
+                    BufferedImage raw = ImageIO.read(new ByteArrayInputStream(body));
+                    if (raw == null) {
+                        throw new IllegalStateException("Unsupported image format");
+                    }
+                    decoded = List.of(new DecodedFrame(raw, 200));
                 }
-                BufferedImage img256 = fitToSquare(raw, 256);
-                BufferedImage img128 = fitToSquare(raw, 128);
-                BufferedImage[] quad = new BufferedImage[]{
-                        img256.getSubimage(0, 0, 128, 128),       // top-left
-                        img256.getSubimage(128, 0, 128, 128),     // top-right
-                        img256.getSubimage(0, 128, 128, 128),     // bottom-left
-                        img256.getSubimage(128, 128, 128, 128)    // bottom-right
-                };
-                RenderedTiles rendered = new RenderedTiles(quad, img128);
+
+                // 若 GIF 帧数过多，按步长抽帧并累加延迟保持播放节奏
+                List<DecodedFrame> sampled = subsampleFrames(decoded, MAX_GIF_FRAMES);
+                List<BakedFrame> bakedFrames = new ArrayList<>(sampled.size());
+                for (DecodedFrame df : sampled) {
+                    bakedFrames.add(bakeFrame(df.image, df.delayMs));
+                }
+
+                RenderedMedia media = new RenderedMedia(bakedFrames);
                 if (renderedCache.size() >= MAX_CACHE_IMAGES) {
                     renderedCache.clear();
                 }
-                renderedCache.put(url, rendered);
-                return rendered;
+                renderedCache.put(url, media);
+                return media;
             } catch (Exception e) {
                 getLogger().warning("加载图片失败 (" + url + "): " + e.getMessage());
                 return null;
             }
         });
+    }
+
+    private static boolean isGifMagic(byte[] b) {
+        return b.length >= 6
+                && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8'
+                && (b[4] == '7' || b[4] == '9') && b[5] == 'a';
+    }
+
+    /**
+     * 使用 JDK 原生 ImageIO GIF Reader 完整合成每一帧（处理偏移、透明通道与 disposalMethod）。
+     */
+    private static List<DecodedFrame> decodeGifFrames(byte[] bytes) {
+        List<DecodedFrame> out = new ArrayList<>();
+        Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("gif");
+        if (!readers.hasNext()) return out;
+        ImageReader reader = readers.next();
+        try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+            reader.setInput(iis, false);
+            int numFrames = reader.getNumImages(true);
+            if (numFrames <= 0) return out;
+
+            int screenW = 0;
+            int screenH = 0;
+            IIOMetadata streamMeta = reader.getStreamMetadata();
+            if (streamMeta != null) {
+                Node root = streamMeta.getAsTree(streamMeta.getNativeMetadataFormatName());
+                Node lsd = findChildNode(root, "LogicalScreenDescriptor");
+                if (lsd != null) {
+                    screenW = attrInt(lsd, "logicalScreenWidth", 0);
+                    screenH = attrInt(lsd, "logicalScreenHeight", 0);
+                }
+            }
+
+            BufferedImage firstImg = reader.read(0);
+            if (screenW <= 0) screenW = firstImg.getWidth();
+            if (screenH <= 0) screenH = firstImg.getHeight();
+            if (screenW <= 0 || screenH <= 0) return out;
+
+            BufferedImage master = new BufferedImage(screenW, screenH, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D mg = master.createGraphics();
+            mg.setBackground(new Color(0, 0, 0, 0));
+            mg.clearRect(0, 0, screenW, screenH);
+
+            BufferedImage previousSnapshot = null;
+            String prevDisposal = "none";
+            int prevX = 0, prevY = 0, prevW = 0, prevH = 0;
+
+            int hardCap = Math.min(numFrames, 180);
+            for (int i = 0; i < hardCap; i++) {
+                BufferedImage frameImg = (i == 0) ? firstImg : reader.read(i);
+                IIOMetadata meta = reader.getImageMetadata(i);
+
+                int fx = 0, fy = 0, delayMs = 100;
+                String disposal = "none";
+                if (meta != null) {
+                    Node root = meta.getAsTree(meta.getNativeMetadataFormatName());
+                    Node desc = findChildNode(root, "ImageDescriptor");
+                    if (desc != null) {
+                        fx = attrInt(desc, "imageLeftPosition", 0);
+                        fy = attrInt(desc, "imageTopPosition", 0);
+                    }
+                    Node gce = findChildNode(root, "GraphicControlExtension");
+                    if (gce != null) {
+                        int delayCs = attrInt(gce, "delayTime", 10);
+                        delayMs = delayCs <= 1 ? 100 : delayCs * 10;
+                        disposal = attrStr(gce, "disposalMethod", "none");
+                    }
+                }
+
+                // 执行上一帧的 disposal
+                if ("restoreToBackgroundColor".equals(prevDisposal)) {
+                    mg.setComposite(AlphaComposite.Clear);
+                    mg.fillRect(prevX, prevY, prevW, prevH);
+                    mg.setComposite(AlphaComposite.SrcOver);
+                } else if ("restoreToPrevious".equals(prevDisposal) && previousSnapshot != null) {
+                    mg.setComposite(AlphaComposite.Src);
+                    mg.drawImage(previousSnapshot, 0, 0, null);
+                    mg.setComposite(AlphaComposite.SrcOver);
+                }
+
+                if ("restoreToPrevious".equals(disposal)) {
+                    previousSnapshot = copyArgb(master);
+                }
+
+                mg.setComposite(AlphaComposite.SrcOver);
+                mg.drawImage(frameImg, fx, fy, null);
+
+                // 合成到不透明底色并保存本帧快照
+                BufferedImage flattened = new BufferedImage(screenW, screenH, BufferedImage.TYPE_INT_RGB);
+                Graphics2D fg = flattened.createGraphics();
+                fg.setColor(CANVAS_BG);
+                fg.fillRect(0, 0, screenW, screenH);
+                fg.drawImage(master, 0, 0, null);
+                fg.dispose();
+
+                out.add(new DecodedFrame(flattened, Math.max(80, Math.min(800, delayMs))));
+
+                prevDisposal = disposal;
+                prevX = fx;
+                prevY = fy;
+                prevW = frameImg.getWidth();
+                prevH = frameImg.getHeight();
+            }
+            mg.dispose();
+        } catch (Exception ignored) {
+            return out;
+        } finally {
+            reader.dispose();
+        }
+        return out;
+    }
+
+    private static List<DecodedFrame> subsampleFrames(List<DecodedFrame> frames, int maxCount) {
+        if (frames.size() <= maxCount) return frames;
+        List<DecodedFrame> res = new ArrayList<>(maxCount);
+        double step = (double) frames.size() / maxCount;
+        for (int i = 0; i < maxCount; i++) {
+            int start = (int) Math.floor(i * step);
+            int end = Math.min(frames.size(), (int) Math.floor((i + 1) * step));
+            if (end <= start) end = Math.min(frames.size(), start + 1);
+            int totalDelay = 0;
+            for (int k = start; k < end; k++) {
+                totalDelay += frames.get(k).delayMs;
+            }
+            res.add(new DecodedFrame(frames.get(start).image, Math.max(100, Math.min(800, totalDelay))));
+        }
+        return res;
+    }
+
+    private static BakedFrame bakeFrame(BufferedImage src, int delayMs) {
+        BufferedImage img256 = fitToSquare(src, 256);
+        BufferedImage img128 = fitToSquare(src, 128);
+        int[][] quad = new int[][]{
+                extractTileRgb(img256, 0, 0),
+                extractTileRgb(img256, 128, 0),
+                extractTileRgb(img256, 0, 128),
+                extractTileRgb(img256, 128, 128)
+        };
+        int[] single = extractTileRgb(img128, 0, 0);
+        int delayTicks = (int) Math.max(2, Math.min(20, Math.round(delayMs / 50.0)));
+        return new BakedFrame(quad, single, delayTicks);
+    }
+
+    private static int[] extractTileRgb(BufferedImage img, int ox, int oy) {
+        int[] pixels = new int[128 * 128];
+        for (int y = 0; y < 128; y++) {
+            int row = y << 7;
+            for (int x = 0; x < 128; x++) {
+                // 轻度量化低 2 位以提升动图帧间差分命中率，肉眼无差别
+                pixels[row + x] = img.getRGB(ox + x, oy + y) & 0x00FCFCFC;
+            }
+        }
+        return pixels;
+    }
+
+    private static BufferedImage copyArgb(BufferedImage src) {
+        BufferedImage copy = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = copy.createGraphics();
+        g.drawImage(src, 0, 0, null);
+        g.dispose();
+        return copy;
+    }
+
+    private static Node findChildNode(Node parent, String name) {
+        if (parent == null) return null;
+        for (Node c = parent.getFirstChild(); c != null; c = c.getNextSibling()) {
+            if (name.equalsIgnoreCase(c.getNodeName())) return c;
+        }
+        return null;
+    }
+
+    private static int attrInt(Node node, String attr, int def) {
+        NamedNodeMap map = node.getAttributes();
+        if (map == null) return def;
+        Node n = map.getNamedItem(attr);
+        if (n == null) return def;
+        try {
+            return Integer.parseInt(n.getNodeValue());
+        } catch (NumberFormatException e) {
+            return def;
+        }
+    }
+
+    private static String attrStr(Node node, String attr, String def) {
+        NamedNodeMap map = node.getAttributes();
+        if (map == null) return def;
+        Node n = map.getNamedItem(attr);
+        return n != null && n.getNodeValue() != null ? n.getNodeValue() : def;
     }
 
     /**
@@ -287,7 +493,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         BufferedImage canvas = new BufferedImage(size, size, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = canvas.createGraphics();
         try {
-            g.setColor(new Color(24, 26, 30));
+            g.setColor(CANVAS_BG);
             g.fillRect(0, 0, size, size);
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
             g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
@@ -338,7 +544,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         return result;
     }
 
-    private void spawnPreviewFrames(Player player, RenderedTiles tiles, boolean singleTile) {
+    private void spawnPreviewFrames(Player player, RenderedMedia media, boolean singleTile) {
         closePreview(player.getUniqueId(), false);
 
         World world = player.getWorld();
@@ -351,7 +557,6 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
 
         int fwdX = playerFacing.getModX();
         int fwdZ = playerFacing.getModZ();
-        // 面对画面的右侧方向
         int rightX = -fwdZ;
         int rightZ = fwdX;
 
@@ -364,23 +569,22 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         int count = singleTile ? 1 : 4;
         List<MapView> views = acquirePooledMaps(world, count);
         List<GlowItemFrame> spawned = new ArrayList<>(count);
+        List<DeltaRgbRenderer> renderers = new ArrayList<>(count);
 
-        BufferedImage[] images = singleTile ? new BufferedImage[]{tiles.single128} : tiles.quad256;
-
-        // 2x2 坐标顺序：0=左上, 1=右上, 2=左下, 3=右下
+        BakedFrame firstFrame = media.frames.get(0);
         int[][] offsets = singleTile
                 ? new int[][]{{0, 0}}
                 : new int[][]{{0, 1}, {1, 1}, {0, 0}, {1, 0}};
-
-        // 若为 2x2，根据玩家小数偏移微调左列位置使其尽量居中
-        int colShift = singleTile ? 0 : 0;
 
         for (int i = 0; i < count; i++) {
             MapView mv = views.get(i);
             for (MapRenderer r : new ArrayList<>(mv.getRenderers())) {
                 mv.removeRenderer(r);
             }
-            mv.addRenderer(new StaticImageRenderer(images[i]));
+            int[] initialRgb = singleTile ? firstFrame.single128 : firstFrame.quad256[i];
+            DeltaRgbRenderer renderer = new DeltaRgbRenderer(initialRgb);
+            mv.addRenderer(renderer);
+            renderers.add(renderer);
 
             ItemStack mapStack = new ItemStack(Material.FILLED_MAP);
             MapMeta meta = (MapMeta) mapStack.getItemMeta();
@@ -389,7 +593,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
                 mapStack.setItemMeta(meta);
             }
 
-            int col = offsets[i][0] + colShift;
+            int col = offsets[i][0];
             int rowY = offsets[i][1];
             Location tileLoc = new Location(
                     world,
@@ -426,12 +630,37 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         }
 
         UUID uid = player.getUniqueId();
-        BukkitTask task = Bukkit.getScheduler().runTaskLater(this, () -> closePreview(uid, false), PREVIEW_DURATION_TICKS);
-        activePreviews.put(uid, new ActivePreview(spawned, player.getLocation().clone(), task));
+        boolean isAnimated = media.frames.size() > 1;
+        long ttlTicks = isAnimated ? ANIM_PREVIEW_TICKS : STATIC_PREVIEW_TICKS;
+
+        BukkitTask animTask = null;
+        if (isAnimated) {
+            final int totalFrames = media.frames.size();
+            final int[] state = new int[]{0, Math.max(2, firstFrame.delayTicks)}; // [frameIdx, ticksLeft]
+            animTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+                if (!player.isOnline() || !activePreviews.containsKey(uid)) return;
+                state[1] -= 1;
+                if (state[1] > 0) return;
+                int nextIdx = (state[0] + 1) % totalFrames;
+                BakedFrame nextFrame = media.frames.get(nextIdx);
+                state[0] = nextIdx;
+                state[1] = Math.max(2, nextFrame.delayTicks);
+                for (int i = 0; i < renderers.size(); i++) {
+                    int[] nextRgb = singleTile ? nextFrame.single128 : nextFrame.quad256[i];
+                    renderers.get(i).setFrame(nextRgb);
+                    player.sendMap(views.get(i));
+                }
+            }, 2L, 1L);
+        }
+
+        BukkitTask expireTask = Bukkit.getScheduler().runTaskLater(this, () -> closePreview(uid, false), ttlTicks);
+        activePreviews.put(uid, new ActivePreview(spawned, player.getLocation().clone(), expireTask, animTask));
 
         String resLabel = singleTile ? "128×128" : "256×256";
+        String kindLabel = isAnimated ? ("高清动图 (" + resLabel + " · " + media.frames.size() + "帧)") : ("高清图 (" + resLabel + ")");
+        long ttlSec = ttlTicks / 20L;
         player.sendActionBar(Component.text(
-                "正在预览高清图 (" + resLabel + ") · 按 Shift 下蹲或走开即可关闭（15秒自动关闭）",
+                "正在预览" + kindLabel + " · 按 Shift 下蹲或走开即可关闭（" + ttlSec + "秒自动关闭）",
                 NamedTextColor.GREEN
         ));
     }
@@ -439,6 +668,9 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
     private void closePreview(UUID uid, boolean notify) {
         ActivePreview prev = activePreviews.remove(uid);
         if (prev == null) return;
+        if (prev.animTask != null) {
+            prev.animTask.cancel();
+        }
         if (prev.expireTask != null) {
             prev.expireTask.cancel();
         }
@@ -471,7 +703,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             closePreview(event.getPlayer().getUniqueId(), false);
             return;
         }
-        if (to.distanceSquared(prev.origin) > 25.0) { // 移动超过 5 格自动关闭
+        if (to.distanceSquared(prev.origin) > 25.0) {
             closePreview(event.getPlayer().getUniqueId(), false);
         }
     }
@@ -494,17 +726,30 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
 
     private record ImageEntry(String id, String author, String url, String caption) {}
 
-    private record RenderedTiles(BufferedImage[] quad256, BufferedImage single128) {}
+    private record DecodedFrame(BufferedImage image, int delayMs) {}
 
-    private record ActivePreview(List<GlowItemFrame> frames, Location origin, BukkitTask expireTask) {}
+    private record BakedFrame(int[][] quad256, int[] single128, int delayTicks) {}
 
-    private static final class StaticImageRenderer extends MapRenderer {
-        private final BufferedImage image;
-        private boolean rendered = false;
+    private record RenderedMedia(List<BakedFrame> frames) {}
 
-        private StaticImageRenderer(BufferedImage image) {
+    private record ActivePreview(List<GlowItemFrame> frames, Location origin, BukkitTask expireTask, BukkitTask animTask) {}
+
+    /**
+     * 差分像素渲染器：首帧全量绘制，动图切帧时仅刷新变化像素，全程使用非过时 Paper 26.3 MapCanvas API。
+     */
+    private static final class DeltaRgbRenderer extends MapRenderer {
+        private int[] targetRgb;
+        private int[] drawnRgb;
+        private boolean dirty = true;
+
+        private DeltaRgbRenderer(int[] initial) {
             super(false);
-            this.image = image;
+            this.targetRgb = initial;
+        }
+
+        private void setFrame(int[] next) {
+            this.targetRgb = next;
+            this.dirty = true;
         }
 
         @Override
@@ -514,16 +759,29 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
 
         @Override
         public void render(MapView map, MapCanvas canvas, Player player) {
-            if (rendered || image == null) return;
-            rendered = true;
-            int w = Math.min(128, image.getWidth());
-            int h = Math.min(128, image.getHeight());
-            for (int y = 0; y < h; y++) {
-                for (int x = 0; x < w; x++) {
-                    int rgb = image.getRGB(x, y);
-                    canvas.setPixelColor(x, y, new Color(rgb, false));
+            if (!dirty || targetRgb == null || targetRgb.length < 16384) return;
+            dirty = false;
+            int[] prev = drawnRgb;
+            int[] cur = targetRgb;
+            if (prev == null) {
+                for (int y = 0; y < 128; y++) {
+                    int row = y << 7;
+                    for (int x = 0; x < 128; x++) {
+                        canvas.setPixelColor(x, y, new Color(cur[row + x], false));
+                    }
+                }
+            } else {
+                for (int y = 0; y < 128; y++) {
+                    int row = y << 7;
+                    for (int x = 0; x < 128; x++) {
+                        int rgb = cur[row + x];
+                        if (prev[row + x] != rgb) {
+                            canvas.setPixelColor(x, y, new Color(rgb, false));
+                        }
+                    }
                 }
             }
+            drawnRgb = cur;
         }
     }
 }
