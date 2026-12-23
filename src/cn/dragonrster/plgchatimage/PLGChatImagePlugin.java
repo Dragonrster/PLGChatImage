@@ -181,7 +181,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             msg = msg.append(Component.text(caption + " ", NamedTextColor.YELLOW));
         }
 
-        Component viewBtn = Component.text(looksGif ? "[点击游戏内看动图]" : "[点击游戏内看高清图]", NamedTextColor.GOLD, TextDecoration.BOLD)
+        Component viewBtn = Component.text("[点击查看]", NamedTextColor.GOLD, TextDecoration.BOLD)
                 .clickEvent(ClickEvent.runCommand("/plgimg view " + id))
                 .hoverEvent(HoverEvent.showText(Component.text("在眼前展示 256×256 高清预览（支持 GIF 动图，下蹲即可关闭）", NamedTextColor.GREEN)));
 
