@@ -1,0 +1,12 @@
+# PLGChatImage
+
+Purpur / Paper 26.3 零 Mod 聊天图片高清预览插件（256×256 发光地图展示框）。
+
+## 安装
+下载 Release 中的 `PLGChatImage-1.0.0.jar` 放入服务端 `plugins/`，重启即可（需 Java 25）。
+
+## 指令
+- `/plgimg broadcast <发送者> <图片URL> [文字]` — 广播带预览按钮的图片消息（控制台 / OP）
+- `/plgimg view <编号> [1]` — 查看 256×256（加 `1` 为 128×128）预览，下蹲 / 走开 / 15 秒自动关闭
+- `/plgimg show <图片URL> [1]` — 直接预览指定链接（OP）
+- `/plgimg close` — 关闭当前预览

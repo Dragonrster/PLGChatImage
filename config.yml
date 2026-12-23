@@ -1,0 +1,2 @@
+# PLGChatImage 配置（地图池 ID 会自动管理，最多创建 16 张复用，不会污染存档）
+pooled-map-ids: []

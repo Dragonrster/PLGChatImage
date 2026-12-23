@@ -1,0 +1,21 @@
+name: PLGChatImage
+version: 1.0.0
+main: cn.dragonrster.plgchatimage.PLGChatImagePlugin
+api-version: '1.21'
+author: Dragonrster
+description: QQ /mcsay 高清图片游戏内地图预览（256x256 发光展示框，零 Mod、零材质包、零背包风险）
+commands:
+  plgimg:
+    description: 预览或广播聊天高清图片
+    usage: /plgimg <view|show|close|broadcast>
+    aliases: [qqimg, chatimg]
+permissions:
+  plgchatimage.view:
+    description: 允许点击预览 QQ 聊天图片
+    default: true
+  plgchatimage.show:
+    description: 允许主动通过 URL 预览图片
+    default: op
+  plgchatimage.broadcast:
+    description: 允许广播 QQ 聊天图片（控制台 / 管理员）
+    default: op
