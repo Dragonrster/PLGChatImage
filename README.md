@@ -3,7 +3,7 @@
 Purpur / Paper 26.3 零 Mod 聊天图片 & GIF 动图高清预览插件（256×256 发光地图展示框）。
 
 ## 安装
-下载 Release 中的 `PLGChatImage-1.1.0.jar` 放入服务端 `plugins/`，重启即可（需 Java 25）。
+下载 Release 中的 `PLGChatImage-1.1.1.jar` 放入服务端 `plugins/`，重启即可（需 Java 25）。
 
 ## 指令
 - `/plgimg broadcast <发送者> <图片URL> [文字]` — 广播带预览按钮的图片/动图消息（控制台 / OP）

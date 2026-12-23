@@ -185,11 +185,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
                 .clickEvent(ClickEvent.runCommand("/plgimg view " + id))
                 .hoverEvent(HoverEvent.showText(Component.text("在眼前展示 256×256 高清预览（支持 GIF 动图，下蹲即可关闭）", NamedTextColor.GREEN)));
 
-        Component webBtn = Component.text(" [浏览器看原图]", NamedTextColor.GRAY, TextDecoration.UNDERLINED)
-                .clickEvent(ClickEvent.openUrl(url))
-                .hoverEvent(HoverEvent.showText(Component.text("在浏览器中打开原始高清图片", NamedTextColor.GRAY)));
-
-        Bukkit.broadcast(msg.append(viewBtn).append(webBtn));
+        Bukkit.broadcast(msg.append(viewBtn));
         sender.sendMessage(Component.text("PLGIMG_OK:" + id, NamedTextColor.GREEN));
     }
 
@@ -209,7 +205,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         String id = args[1].trim();
         ImageEntry entry = recentImages.get(id);
         if (entry == null) {
-            player.sendMessage(Component.text("该图片预览已过期，请直接点击「浏览器看原图」。", NamedTextColor.GRAY));
+            player.sendMessage(Component.text("该图片预览已过期。", NamedTextColor.GRAY));
             return;
         }
         boolean singleTile = args.length >= 3 && "1".equals(args[2].trim());
@@ -239,7 +235,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
             Bukkit.getScheduler().runTask(this, () -> {
                 if (!player.isOnline()) return;
                 if (err != null || media == null || media.frames.isEmpty()) {
-                    player.sendActionBar(Component.text("图片加载失败，请点击「浏览器看原图」", NamedTextColor.RED));
+                    player.sendActionBar(Component.text("图片加载失败", NamedTextColor.RED));
                     return;
                 }
                 spawnPreviewFrames(player, media, singleTile);
@@ -625,7 +621,7 @@ public final class PLGChatImagePlugin extends JavaPlugin implements CommandExecu
         }
 
         if (spawned.isEmpty()) {
-            player.sendActionBar(Component.text("当前位置无法展开预览，请换一处空地或点「浏览器看原图」", NamedTextColor.RED));
+            player.sendActionBar(Component.text("当前位置无法展开预览，请换一处空地重试", NamedTextColor.RED));
             return;
         }
 
