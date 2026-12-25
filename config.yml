@@ -1,2 +1,2 @@
-# PLGChatImage 配置（地图池 ID 会自动管理，最多创建 16 张复用，不会污染存档）
+# PLGChatImage 配置（v1.1.3 起使用纯 TextDisplay Billboard.CENTER 悬浮展示，不再创建或占用任何地图 ID）
 pooled-map-ids: []
